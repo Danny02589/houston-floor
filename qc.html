@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Houston QC errors</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Open+Sans:wght@400;600;700;800&display=swap" rel="stylesheet">
+<script>
+/* GitHub storage adapter: gives the app the same db / user / downloads calls it uses inside Claude,
+   but keeps the data as JSON files in a private GitHub repo.
+   Files: data/emp.json, data/sched.json, data/att/YYYY-MM.json, data/prod/YYYY-MM.json */
+(function(){
+  const CFG_KEY='hou.cfg';
+  const DEF={owner:'Danny02589',repo:'houston-floor-data',branch:'main'};
+  const POLL_MS=45000;
+  let cfg=null;try{cfg=JSON.parse(localStorage.getItem(CFG_KEY)||'null')}catch(e){}
+  const api=(p,o={})=>fetch('https://api.github.com/repos/'+cfg.owner+'/'+cfg.repo+'/'+p,{...o,headers:{Accept:'application/vnd.github+json',Authorization:'Bearer '+cfg.token,'X-GitHub-Api-Version':'2022-11-28',...(o.headers||{})},cache:'no-store'});
+  const b64e=s=>{const b=new TextEncoder().encode(s);let x='';for(let i=0;i<b.length;i+=0x8000)x+=String.fromCharCode.apply(null,b.subarray(i,i+0x8000));return btoa(x)};
+  const b64d=s=>new TextDecoder().decode(Uint8Array.from(atob(s.replace(/\n/g,'')),c=>c.charCodeAt(0)));
+  const err=(code,message)=>Object.assign(new Error(message),{code,message});
+
+  // ---- file cache with sha
+  const files={}; // path -> {data, sha, at}
+  async function readFile(path,force){const f=files[path];if(f&&!force&&Date.now()-f.at<POLL_MS)return f;
+    const r=await api('contents/'+path+'?ref='+cfg.branch);
+    if(r.status==404){files[path]={data:{},sha:null,at:Date.now()};return files[path]}
+    if(r.status==401||r.status==403)throw err('revoked','GitHub refused the access key ('+r.status+')');
+    if(!r.ok)throw err('unavailable','GitHub read failed ('+r.status+')');
+    const j=await r.json();let data={};
+    if(j.content)data=JSON.parse(b64d(j.content)||'{}');
+    else if(j.download_url||j.git_url){const b=await api('git/blobs/'+j.sha);const bj=await b.json();data=JSON.parse(b64d(bj.content)||'{}')}
+    files[path]={data,sha:j.sha,at:Date.now()};return files[path]}
+  const queues={};
+  const actor=()=>window.ARC_ACTOR||'';
+  const same=(a,b)=>{const c=o=>{if(!o||typeof o!='object')return o;const x={...o};delete x.b;delete x.t;return JSON.stringify(x)};return c(a)===c(b)};
+  // stamp who/when on each changed attendance or station entry
+  function stamp(before,after){const who=actor();if(!who||!after||!after.r)return;const at=new Date().toISOString();
+    for(const [k,v] of Object.entries(after.r)){if(v&&typeof v=='object'&&!same(v,before&&before.r&&before.r[k])){v.b=who;v.t=at}}}
+  function writeFile(path,mutate,msg){const run=async()=>{for(let a=0;a<5;a++){const f=await readFile(path,a>0);const data=structuredClone(f.data);mutate(data);
+      let m=typeof msg=='function'?msg(f.data,data):msg;m=(actor()?'['+actor()+'] ':'')+(m||('Update '+path));if(m.length>900)m=m.slice(0,897)+'…';
+      const r=await api('contents/'+path,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:m,content:b64e(JSON.stringify(data)),branch:cfg.branch,...(f.sha?{sha:f.sha}:{})})});
+      if(r.ok){const j=await r.json();files[path]={data,sha:j.content.sha,at:Date.now()};notify(path);return}
+      if(r.status==409||r.status==422){await new Promise(z=>setTimeout(z,300+Math.random()*700));continue}
+      if(r.status==401||r.status==403)throw err('revoked','GitHub refused the save ('+r.status+'). Check this PC\'s access key.');
+      throw err('unavailable','GitHub save failed ('+r.status+')')}
+    throw err('unavailable','Too many people saving at once. Try again.')};
+    const p=(queues[path]||Promise.resolve()).then(run,run);queues[path]=p.catch(()=>{});return p}
+
+  // ---- path mapping
+  const fileFor=(col,id)=>col=='emp'?'data/emp.json':col=='sched'?'data/sched.json':col=='usr'?'data/users.json':col=='trn'?'data/train.json':col=='saf'?'data/safety.json':col=='trc'?'data/trc/'+id+'.json':'data/'+col+'/'+id.slice(0,7)+'.json';
+  const monthsBetween=(a,b)=>{const out=[];let [y,m]=a.slice(0,7).split('-').map(Number);const [Y,M]=b.slice(0,7).split('-').map(Number);while(y<Y||(y==Y&&m<=M)){out.push(y+'-'+String(m).padStart(2,'0'));m++;if(m>12){m=1;y++}}return out};
+  const snapDoc=(id,data)=>({id,exists:data!=null,data:()=>data==null?undefined:data,metadata:{fromCache:false,hasPendingWrites:false}});
+  const merge=(t,s)=>{for(const[k,v]of Object.entries(s)){if(v===null)delete t[k];else if(v&&typeof v=='object'&&!Array.isArray(v)&&t[k]&&typeof t[k]=='object')merge(t[k],v);else t[k]=v}return t};
+
+  // ---- listeners
+  const listeners=new Set();
+  function notify(path){for(const l of listeners)if(l.paths().includes(path))l.fire()}
+  setInterval(async()=>{if(document.hidden)return;const ps=new Set();for(const l of listeners)l.paths().forEach(p=>ps.add(p));
+    for(const p of ps){const old=files[p]&&files[p].sha;try{const f=await readFile(p,true);if(f.sha!==old)notify(p)}catch(e){}}},POLL_MS);
+
+  function docRef(path){const [col,id]=path.split('/');const fp=fileFor(col,id);
+    const st=['att','stn'].includes(col);
+    const desc=verb=>(b,a)=>{try{if(window.arcDescribe){const t=window.arcDescribe(col,id,b[id],a[id]);if(t)return t}}catch(e){}return verb+' '+path};
+    return {id,path,
+      async get(){const f=await readFile(fp);return snapDoc(id,f.data[id]??null)},
+      set(o){return writeFile(fp,d=>{const b=d[id];d[id]=structuredClone(o);if(st)stamp(b,d[id])},desc('Set'))},
+      async update(o){const f=await readFile(fp,true);if(f.data[id]==null)throw err('invalid_argument','Document does not exist');return writeFile(fp,d=>{if(d[id]==null)throw err('invalid_argument','Document does not exist');const b=structuredClone(d[id]);merge(d[id],structuredClone(o));if(st)stamp(b,d[id])},desc('Update'))},
+      delete(){return writeFile(fp,d=>{delete d[id]},desc('Delete'))},
+      onSnapshot(next,error){const l={paths:()=>[fp],fire:async()=>{try{next(await this.get())}catch(e){error&&error(e)}}};l.fire=l.fire.bind(this);listeners.add(l);l.fire();return()=>listeners.delete(l)},
+      collection(){throw err('invalid_argument','Subcollections are not supported')}}}
+  function query(col,filters){const q={
+      where(f,op,v){return query(col,filters.concat([[f,op,v]]))},orderBy(){return q},limit(){return q},
+      paths(){if(col=='emp'||col=='sched'||col=='usr'||col=='trn'||col=='saf')return [fileFor(col,'')];let from='2026-01-01',to=new Date().getFullYear()+1+'-12-31';
+        for(const [f,op,v] of filters)if(f=='date'){if(op=='>='||op=='>')from=v;if(op=='<='||op=='<')to=v;if(op=='=='){from=v;to=v}}
+        return monthsBetween(from,to).map(m=>'data/'+col+'/'+m+'.json')},
+      async get(){const out=[];for(const p of q.paths()){const f=await readFile(p);for(const [id,d] of Object.entries(f.data)){if(d==null)continue;
+          if(filters.every(([fl,op,v])=>{const x=d[fl];return op=='>='?x>=v:op=='<='?x<=v:op=='>'?x>v:op=='<'?x<v:op=='=='?x==v:op=='!='?x!=v:true}))out.push(snapDoc(id,d))}}
+        out.sort((a,b)=>a.id<b.id?-1:1);return {docs:out,size:out.length,empty:!out.length,docChanges:()=>[],metadata:{fromCache:false,hasPendingWrites:false}}},
+      onSnapshot(next,error){const l={paths:q.paths,fire:async()=>{try{next(await q.get())}catch(e){error&&error(e)}}};listeners.add(l);l.fire();return()=>listeners.delete(l)},
+      doc(id){return docRef(col+'/'+(id||('n'+Date.now().toString(36))))},
+      async add(o){const r=docRef(col+'/n'+Date.now().toString(36));await r.set(o);return r}};return q}
+  const db={doc:docRef,collection:c=>query(c,[])};
+  const user={isOwner:async()=>true,canEdit:async()=>true,can:async()=>true,id:async()=>cfg&&cfg.owner,me:async()=>({id:cfg&&cfg.owner,name:''})};
+  const downloads={async save({filename,data}){const b=data instanceof Blob?data:new Blob([data]);const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),5000);return {status:'saved'}}};
+
+  // ---- connect screen
+  function connectScreen(msg){const d=document.createElement('div');d.id='ghc';d.innerHTML=`<style>#ghc{position:fixed;inset:0;background:#111C2D;display:grid;place-items:center;z-index:99;font-family:"Open Sans",system-ui,sans-serif}#ghc form{background:#fff;color:#1F2A37;border-radius:14px;padding:24px;width:min(440px,92vw);display:grid;gap:10px}#ghc h2{margin:0;font-size:22px}#ghc input{border:1px solid #cfd8e3;border-radius:8px;padding:9px 10px;font-size:15px}#ghc button{background:#2F6BE8;color:#fff;border:0;border-radius:8px;padding:10px;font-weight:700;font-size:15px;cursor:pointer}#ghc p{margin:0;font-size:13px;color:#6B7785}#ghc .e{color:#b3172d;font-weight:600}</style>
+      <form><h2>◆ ARC Workforce</h2><p>Connect this PC to the attendance data. You only do this once per PC.</p>
+      <label><p>Access key</p><input name="t" type="password" autocomplete="off" required placeholder="github_pat_…"></label>
+      <details><summary style="font-size:13px;color:#6B7785;cursor:pointer">Data location</summary><label><p>Owner</p><input name="o" value="${(cfg&&cfg.owner)||DEF.owner}"></label><label><p>Data repo</p><input name="r" value="${(cfg&&cfg.repo)||DEF.repo}"></label></details>
+      ${msg?`<p class="e"></p>`:''}<button>Connect</button><p>Ask the app owner for an access key. It only opens the ARC attendance data.</p></form>`;
+    document.body.appendChild(d);if(msg)d.querySelector('.e').textContent=msg;
+    d.querySelector('form').onsubmit=async ev=>{ev.preventDefault();const f=ev.target;const c={owner:f.o.value.trim(),repo:f.r.value.trim(),branch:'main',token:f.t.value.trim()};
+      const r=await fetch('https://api.github.com/repos/'+c.owner+'/'+c.repo,{headers:{Authorization:'Bearer '+c.token,Accept:'application/vnd.github+json'}});
+      if(!r.ok){d.remove();return connectScreen('That key could not open '+c.owner+'/'+c.repo+' ('+r.status+').')}
+      try{localStorage.setItem(CFG_KEY,JSON.stringify(c))}catch(e){}location.reload()}}
+  const assets={};window.arcAsset=name=>assets[name]||(assets[name]=api('contents/data/art/'+name+'?ref='+cfg.branch,{headers:{Accept:'application/vnd.github.raw'}}).then(r=>r.ok?r.blob():Promise.reject(err('unavailable','Image '+name+' not found'))).then(b=>URL.createObjectURL(b)));
+  window.arcCommits=async(page=1,path)=>{const r=await api('commits?per_page=100&page='+page+(path?'&path='+encodeURIComponent(path):''));if(!r.ok)throw err('unavailable','GitHub history failed ('+r.status+')');return (await r.json()).map(c=>({sha:c.sha,msg:c.commit.message,at:c.commit.author.date,author:c.commit.author.name}))};
+  window.arcDisconnect=()=>{try{localStorage.removeItem(CFG_KEY)}catch(e){}location.reload()};
+  const ready=cfg&&cfg.token?Promise.resolve(true):new Promise(()=>{document.addEventListener('DOMContentLoaded',()=>connectScreen())});
+  window.claude={use:async n=>{await ready;return n=='db'?db:n=='user'?user:n=='downloads'?downloads:null}};
+})();
+
+</script></head><body>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f3f5f8,#0f1722);--card:light-dark(#fff,#172232);--ink:light-dark(#172033,#e8eef7);--mut:light-dark(#5d6b80,#9aa8bc);--line:light-dark(#e1e6ee,#263447);--acc:#2f6fed;--pal:light-dark(#eef2f8,#1c2a3d)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.4 "Open Sans",system-ui,sans-serif}
+.wrap{max-width:1300px;margin:0 auto;padding:24px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px 24px;box-shadow:0 1px 3px #0000000d}
+h1{margin:0;font-size:26px;font-weight:800}h1 small{display:block;font-size:13px;font-weight:400;color:var(--mut);margin-top:2px}
+.bar{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end;margin:16px 0}
+.bar label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--mut)}
+input,select,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 10px;min-height:38px}
+button{cursor:pointer;font-weight:700}button:hover{border-color:var(--acc)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:16px}
+.stats div{border:1px solid var(--line);border-left:4px solid var(--acc);border-radius:10px;padding:10px 14px}
+.stats b{display:block;font-size:22px}.stats span{font-size:12px;color:var(--mut)}
+.scroll{overflow:auto;border:1px solid var(--line);border-radius:10px}
+table{width:100%;border-collapse:collapse}
+th{position:sticky;top:0;background:var(--card);text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--mut);padding:10px;border-bottom:1px solid var(--line)}
+td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+tr.pal td{background:var(--pal);font-weight:800}
+.bc{font-family:ui-monospace,Consolas,monospace;white-space:nowrap}
+.dim{color:var(--mut);text-align:center;padding:28px}
+.msg{color:#d33;margin:8px 0}
+</style>
+<div class="wrap"><div class="card">
+  <h1>Houston QC errors<small>Scanner QC errors by pallet · missing pages, weird and image quality · same count as the Houston floor screens</small></h1>
+  <div class="bar">
+    <label>Day<input type="date" id="qDay"></label>
+    <label>Shift<select id="qShift"><option value="">Both</option><option>1st</option><option>2nd</option></select></label>
+    <label>Search<input id="qQ" placeholder="Barcode, pallet, station, error" size="28"></label>
+    <button id="qCsv">Export to Excel (CSV)</button>
+  </div>
+  <div class="msg" id="qMsg"></div>
+  <div class="stats" id="qStats"></div>
+  <div class="scroll"><table><thead><tr><th>Box</th><th>ARC barcode</th><th>Station</th><th>Scanned</th><th>Error</th><th>Remark</th><th>QC by</th></tr></thead><tbody id="qRows"></tbody></table></div>
+</div></div>
+<script>
+(async()=>{const db=await window.claude.use('db');const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const ymd=d=>new Intl.DateTimeFormat('en-CA',{timeZone:'America/Chicago'}).format(d);
+const today=()=>ymd(new Date(Date.now()-4*3600e3));// work day runs 4 AM to 4 AM Central
+const tm=m=>{m=((m%1440)+1440)%1440;const h=Math.floor(m/60);return (h%12||12)+':'+String(m%60).padStart(2,'0')+(h<12?' AM':' PM')};
+let TRC=null,unsub=null;
+// qc rows: [project, station, minute of the work day, barcode, pallet, box, error, remark, QC user]
+const list=()=>{const sh=$('#qShift').value,q=$('#qQ').value.trim().toLowerCase();
+  return ((TRC&&TRC.qc)||[]).filter(r=>(!sh||(sh=='2nd'?r[2]>=870:r[2]<870))&&(!q||r.join(' ').toLowerCase().includes(q)))
+   .sort((a,b)=>(a[4]||'~').localeCompare(b[4]||'~')||(a[5]||'').localeCompare(b[5]||'')||a[2]-b[2])};
+function render(){const L=list(),pals={},st={};L.forEach(r=>{(pals[r[4]||'']=pals[r[4]||'']||[]).push(r);st[r[1]]=(st[r[1]]||0)+1});
+  const top=Object.entries(st).sort((a,b)=>b[1]-a[1])[0];
+  $('#qStats').innerHTML=[['QC errors',L.length],['Pallets',Object.keys(pals).length],['1st shift',L.filter(r=>r[2]<870).length],['2nd shift',L.filter(r=>r[2]>=870).length],['Station with the most',top?'#'+top[0]+' · '+top[1]:'—']].map(([a,b])=>`<div><b>${esc(b)}</b><span>${a}</span></div>`).join('');
+  $('#qRows').innerHTML=Object.entries(pals).map(([p,rs])=>`<tr class="pal"><td colspan="7">${esc(p||'No pallet')} · ${rs.length} error${rs.length==1?'':'s'}</td></tr>`+rs.map(r=>`<tr><td>${esc(r[5])}</td><td class="bc">${esc(r[3])}</td><td>${esc(r[1])}</td><td>${tm(r[2])}</td><td>${esc(r[6])}</td><td>${esc(r[7])}</td><td>${esc(r[8])}</td></tr>`).join('')).join('')
+   ||`<tr><td colspan="7" class="dim">${!TRC?'No scan numbers for this day yet.':!TRC.qc?'QC error details are saved from Dec 9, 2026 on.':(TRC.qc.length?'No QC errors match.':'No scanner QC errors this day.')}</td></tr>`}
+function sub(){unsub&&unsub();TRC=null;render();unsub=db.doc('trc/'+($('#qDay').value||today())).onSnapshot(s=>{TRC=s.exists?s.data():null;$('#qMsg').textContent='';render()},e=>$('#qMsg').textContent='Could not load QC errors: '+e.message)}
+$('#qDay').value=today();$('#qDay').addEventListener('change',sub);['qShift','qQ'].forEach(i=>$('#'+i).addEventListener('input',render));
+$('#qCsv').onclick=()=>{const rows=[['Pallet','Box','ARC barcode','Station','Scanned','Error','Remark','QC by']].concat(list().map(r=>[r[4],r[5],r[3],r[1],tm(r[2]),r[6],r[7],r[8]]));
+  const csv='﻿'+rows.map(r=>r.map(c=>'"'+String(c??'').replace(/"/g,'""')+'"').join(',')).join('\r\n');
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download='Houston QC errors '+($('#qDay').value||today())+'.csv';document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove()},1000)};
+sub();
+})();
+</script>
+
+</body></html>
